@@ -33,13 +33,30 @@ COL_CITY      = 'ship-city'
 COL_ADDR1     = 'ship-address-1'
 COL_ADDR2     = 'ship-address-2'
 COL_ADDR3     = 'ship-address-3'
+COL_BUYER     = 'buyer-name'
+
+# --- ブラックリスト設定 ---
+BLACKLIST_FILENAME = 'blacklist.xlsx'
 
 # --- 価格リスト用カラム名（金額取得元） ---
 COL_PRICE     = 'item-price'        # 単価（quantity-purchasedは使わない）
 COL_SHIPPING  = 'shipping-price'
 
-# --- 発送判断基準 ---
-PRICE_THRESHOLD = 1100   # 円（未満 → 郵便書簡 / 以上 → クリックポスト）
+# --- 発送判断基準（デフォルト値） ---
+# input/config.txt が存在すればそちらを優先。なければ以下のデフォルト値を使用。
+DEFAULT_PRICE_THRESHOLD_BY_DAY = {
+    0: 1100,  # 月曜日
+    1: 1100,  # 火曜日
+    2: 1100,  # 水曜日
+    3: 1100,  # 木曜日
+    4: 1100,  # 金曜日
+    5: 1100,  # 土曜日
+    6: 1100,  # 日曜日
+}
+DEFAULT_DAY_CUTOFF_HOUR = 20
+
+# --- 設定ファイル名 ---
+CONFIG_FILENAME = 'config.ini'
 
 # --- 出荷確認URL（URL変更時に修正） ---
 BULK_CONFIRM_BASE_URL = 'https://sellercentral.amazon.co.jp/orders-v3/bulk-confirm-shipment/'
@@ -66,6 +83,92 @@ ADDR_MAX_LINES = 3       # 最大行数（住所4行目は機能しないため3
 # ============================================================
 # 設定ここまで
 # ============================================================
+
+DAY_NAMES_JA = ['月', '火', '水', '木', '金', '土', '日']
+DAY_NAME_TO_INDEX = {name: i for i, name in enumerate(DAY_NAMES_JA)}
+
+
+def load_config(input_dir):
+    """
+    input/config.txt から設定を読み込む
+
+    ファイルが存在しない場合はデフォルト値を返す。
+    書式:
+        カットオフ時刻=20
+        月=1100
+        火=1100
+        ...
+
+    Returns:
+        (price_threshold_by_day: dict, day_cutoff_hour: int)
+    """
+    config_path = os.path.join(input_dir, CONFIG_FILENAME)
+
+    threshold_by_day = dict(DEFAULT_PRICE_THRESHOLD_BY_DAY)
+    cutoff_hour = DEFAULT_DAY_CUTOFF_HOUR
+
+    if not os.path.exists(config_path):
+        return threshold_by_day, cutoff_hour
+
+    try:
+        with open(config_path, encoding='utf-8-sig') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                key = key.strip()
+                value = value.strip()
+
+                if key == 'カットオフ時刻':
+                    cutoff_hour = int(value)
+                elif key in DAY_NAME_TO_INDEX:
+                    idx = DAY_NAME_TO_INDEX[key]
+                    threshold_by_day[idx] = int(value)
+
+        print(f"  設定ファイル読み込み: input/{CONFIG_FILENAME}")
+    except Exception as e:
+        print(f"  警告: 設定ファイル読み込みエラー（デフォルト値を使用）: {e}")
+        threshold_by_day = dict(DEFAULT_PRICE_THRESHOLD_BY_DAY)
+        cutoff_hour = DEFAULT_DAY_CUTOFF_HOUR
+
+    return threshold_by_day, cutoff_hour
+
+
+def get_work_day_and_threshold(now=None, price_threshold_by_day=None,
+                               day_cutoff_hour=None):
+    """
+    現在日時から作業曜日と金額基準を決定する
+
+    day_cutoff_hour 以降は翌日の作業として扱う。
+    例: 火曜 21時 → 水曜扱い
+
+    Args:
+        now: datetime（テスト用。省略時は現在日時）
+        price_threshold_by_day: 曜日別金額基準（省略時はデフォルト）
+        day_cutoff_hour: カットオフ時刻（省略時はデフォルト）
+
+    Returns:
+        (work_weekday: int, threshold: int, work_day_name: str)
+        work_weekday: 0=月 ... 6=日
+    """
+    if now is None:
+        now = datetime.now()
+    if price_threshold_by_day is None:
+        price_threshold_by_day = DEFAULT_PRICE_THRESHOLD_BY_DAY
+    if day_cutoff_hour is None:
+        day_cutoff_hour = DEFAULT_DAY_CUTOFF_HOUR
+
+    work_weekday = now.weekday()  # 0=月 ... 6=日
+    if now.hour >= day_cutoff_hour:
+        work_weekday = (work_weekday + 1) % 7
+
+    threshold = price_threshold_by_day.get(work_weekday, 1100)
+    day_name = DAY_NAMES_JA[work_weekday]
+
+    return work_weekday, threshold, day_name
 
 
 def to_hankaku(text):
@@ -271,11 +374,190 @@ def build_address_string(*parts):
     return ' '.join(non_empty)
 
 
+def normalize_japanese_address(text):
+    """
+    住所の揺らぎを吸収するための正規化
+
+    変換例:
+        "東京都新宿区西新宿1丁目2番地3号 〇〇マンション101号室"
+        → "東京都新宿区西新宿1-2-3-101"
+
+        "東京都新宿区西新宿1-2-3-101"
+        → "東京都新宿区西新宿1-2-3-101"（同一結果）
+    """
+    if not text:
+        return ''
+
+    s = to_hankaku(text.strip())
+
+    # 全角ハイフン類を半角に統一
+    s = re.sub(r'[ー－―‐–—]', '-', s)
+    # 全角スペースを半角に
+    s = s.replace('\u3000', ' ')
+
+    # 日本語住所サフィックスを数字-数字形式に変換（長いパターンから順に適用）
+    # 「1丁目2番地3号」→「1-2-3」
+    s = re.sub(r'(\d+)\s*丁目\s*(\d+)\s*番地?\s*(\d+)\s*号?(?!室)', r'\1-\2-\3', s)
+    # 「1丁目2番地」→「1-2」
+    s = re.sub(r'(\d+)\s*丁目\s*(\d+)\s*番地?', r'\1-\2', s)
+    # 「1丁目」→「1-」
+    s = re.sub(r'(\d+)\s*丁目', r'\1-', s)
+    # 「2番地3号」→「2-3」
+    s = re.sub(r'(\d+)\s*番地?\s*(\d+)\s*号?(?!室)', r'\1-\2', s)
+    # 「2番地」→「2」
+    s = re.sub(r'(\d+)\s*番地', r'\1', s)
+
+    # 建物名を除去し、部屋番号を保持する
+    # 方針: カタカナ2文字以上を含む部分を建物名とみなし除去。部屋番号は保持。
+    room_number = None
+
+    # 部屋番号パターンを先に抽出: 「101号室」
+    room_match = re.search(r'(\d+)\s*号室', s)
+    if room_match:
+        room_number = room_match.group(1)
+        s = s[:room_match.start()] + s[room_match.end():]
+
+    # 建物名パターン: カタカナ2文字以上を含むブロック（＋前後の非数字テキスト）
+    # 例: 「セザール藤代」「グランドタワー」「ABCマンション」
+    # 建物名の後に部屋番号が続く場合はそれも抽出
+    bldg_with_room = re.search(
+        r'\s+[^\d\s]*[ァ-ヴー]{2,}[^\d]*?\s*(\d+)\s*号?\s*$', s
+    )
+    if bldg_with_room:
+        if room_number is None:
+            room_number = bldg_with_room.group(1)
+        s = s[:bldg_with_room.start()]
+    else:
+        # 部屋番号なしの建物名だけ除去
+        bldg_only = re.search(
+            r'\s+[^\d\s]*[ァ-ヴー]{2,}[^\d]*$', s
+        )
+        if bldg_only:
+            s = s[:bldg_only.start()]
+
+    # 部屋番号をハイフンで付加
+    if room_number:
+        s = s.rstrip(' -') + '-' + room_number
+
+    # 連続ハイフンの整理、末尾ハイフン除去
+    s = re.sub(r'-{2,}', '-', s)
+    s = re.sub(r'-\s+', '-', s)
+    s = s.rstrip('-')
+    # 複数スペースを1つに
+    s = re.sub(r'\s+', ' ', s).strip()
+    # 小文字に統一（ローマ字住所対応）
+    s = s.lower()
+
+    return s
+
+
+def normalize_buyer_name(name):
+    """購入者名を正規化（半角変換+strip+小文字）"""
+    if not name:
+        return ''
+    return to_hankaku(name.strip()).lower()
+
+
+def load_blacklist(input_dir):
+    """
+    input/blacklist.xlsx からブラックリストを読み込む
+
+    Returns:
+        (blacklist_buyer_names: set, blacklist_addresses: set)
+        ファイルが存在しない場合は空のセットを返す
+    """
+    bl_path = os.path.join(input_dir, BLACKLIST_FILENAME)
+    if not os.path.exists(bl_path):
+        return set(), set()
+
+    try:
+        import openpyxl
+    except ImportError:
+        print("  警告: openpyxlがインストールされていないためブラックリストを読み込めません")
+        return set(), set()
+
+    buyer_names = set()
+    addresses = set()
+
+    try:
+        wb = openpyxl.load_workbook(bl_path, read_only=True, data_only=True)
+        ws = wb.active
+        for row in ws.iter_rows(min_row=2, values_only=True):
+            if not row or len(row) < 5:
+                continue
+            # C列: 正規化住所
+            norm_addr = row[2]
+            if norm_addr and str(norm_addr).strip():
+                addresses.add(str(norm_addr).strip())
+            # E列: 購入者名前
+            buyer = row[4]
+            if buyer and str(buyer).strip():
+                buyer_names.add(normalize_buyer_name(str(buyer)))
+        wb.close()
+    except Exception as e:
+        print(f"  警告: ブラックリスト読み込みエラー: {e}")
+        return set(), set()
+
+    return buyer_names, addresses
+
+
+def filter_blacklisted_orders(rows, blacklist_buyers, blacklist_addrs):
+    """
+    ブラックリストに一致する注文を除外する
+
+    判定条件:
+        1. 購入者名（buyer-name）がブラックリストと完全一致（正規化後）
+        2. 配送先住所がブラックリストと一致（正規化後、建物名除去）
+
+    Returns:
+        (filtered_rows, blacklisted_orders)
+        blacklisted_orders: [{'order_id': ..., 'reason': ..., 'detail': ...}, ...]
+    """
+    if not blacklist_buyers and not blacklist_addrs:
+        return rows, []
+
+    filtered = []
+    blacklisted = []
+
+    for row in rows:
+        order_id = row.get(COL_ORDER_ID, '').strip()
+        excluded = False
+
+        # 購入者名チェック
+        buyer = normalize_buyer_name(row.get(COL_BUYER, ''))
+        if buyer and buyer in blacklist_buyers:
+            blacklisted.append({
+                'order_id': order_id,
+                'reason': '購入者名一致',
+                'detail': row.get(COL_BUYER, '').strip(),
+            })
+            excluded = True
+
+        # 住所チェック（購入者名で既に除外済みでも記録のため両方チェック）
+        if not excluded:
+            addr = build_address_string(
+                row.get(COL_STATE, ''), row.get(COL_CITY, ''),
+                row.get(COL_ADDR1, ''), row.get(COL_ADDR2, ''),
+                row.get(COL_ADDR3, ''),
+            )
+            norm_addr = normalize_japanese_address(addr)
+            if norm_addr and norm_addr in blacklist_addrs:
+                blacklisted.append({
+                    'order_id': order_id,
+                    'reason': '住所一致',
+                    'detail': addr,
+                })
+                excluded = True
+
+        if not excluded:
+            filtered.append(row)
+
+    return filtered, blacklisted
 
 
 def _read_first_line(filepath):
     """ファイルの1行目を読み取る（エンコーディング自動判定）"""
-    for enc in ['shift_jis', 'utf-8-sig', 'utf-8', 'latin-1']:
+    for enc in ['cp932', 'utf-8-sig', 'utf-8', 'latin-1']:
         try:
             with open(filepath, encoding=enc, errors='strict') as f:
                 return f.readline()
@@ -334,7 +616,7 @@ def read_orders(filepath):
     Returns:
         list of dict（各行をヘッダーにマッピング）
     """
-    encodings = ['shift_jis', 'utf-8-sig', 'utf-8', 'latin-1']
+    encodings = ['cp932', 'utf-8-sig', 'utf-8', 'latin-1']
 
     for enc in encodings:
         try:
@@ -352,7 +634,7 @@ def read_orders(filepath):
             continue
 
     # フォールバック: Shift-JIS で errors='replace'
-    with open(filepath, encoding='shift_jis', errors='replace', newline='') as f:
+    with open(filepath, encoding='cp932', errors='replace', newline='') as f:
         reader = csv.DictReader(f, delimiter='\t')
         rows = list(reader)
     print(f"テキストファイル読み込み完了（Shift-JIS、文字置換あり）")
@@ -383,7 +665,7 @@ def build_price_lookup(rows):
     return dict(lookup)
 
 
-def group_and_classify(rows, price_lookup):
+def group_and_classify(rows, price_lookup, price_threshold=1100):
     """
     注文をグループ化・分類する（配送先単位）
 
@@ -392,8 +674,9 @@ def group_and_classify(rows, price_lookup):
     金額は1回だけ加算する（price_lookup で既に合算済み）。
 
     Args:
-        rows:         送付リストの全行（list of dict）
-        price_lookup: { order_id: total_price } 価格リストから構築した辞書
+        rows:            送付リストの全行（list of dict）
+        price_lookup:    { order_id: total_price } 価格リストから構築した辞書
+        price_threshold: 金額基準（この金額以上→クリックポスト、未満→郵便書簡）
 
     Returns:
         (clickpost_groups, miniletter_groups, duplicates, skipped_orders)
@@ -466,7 +749,7 @@ def group_and_classify(rows, price_lookup):
                 'prices':    [price_lookup[oid] for oid in g['order_ids']],
             })
 
-        if g['total_price'] >= PRICE_THRESHOLD:
+        if g['total_price'] >= price_threshold:
             clickpost_groups.append(g)
         else:
             miniletter_groups.append(g)
@@ -488,7 +771,7 @@ def write_clickpost_csv(groups, template_path, output_path):
     # template.csv からヘッダー行を取得
     header = None
     if os.path.exists(template_path):
-        for enc in ['shift_jis', 'utf-8-sig', 'utf-8']:
+        for enc in ['cp932', 'utf-8-sig', 'utf-8']:
             try:
                 with open(template_path, encoding=enc, errors='strict', newline='') as f:
                     reader = csv.reader(f)
@@ -509,7 +792,7 @@ def write_clickpost_csv(groups, template_path, output_path):
     num_cols = len(header)
     overflow_list = []
 
-    with open(output_path, 'w', encoding='shift_jis', errors='replace', newline='') as f:
+    with open(output_path, 'w', encoding='cp932', errors='replace', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(header)
 
@@ -630,7 +913,8 @@ def write_miniletter_excel(groups, template_xlsm_path, output_path):
 
 
 def write_result_text(clickpost_groups, miniletter_groups, duplicates,
-                      skipped_orders, output_path):
+                      skipped_orders, blacklisted_orders, output_path,
+                      price_threshold=1100, work_day_name=None):
     """
     結果テキスト出力（UTF-8 BOM）
 
@@ -663,8 +947,14 @@ def write_result_text(clickpost_groups, miniletter_groups, duplicates,
     ml_urls  = make_urls(miniletter_groups)
 
     lines = []
+    if work_day_name:
+        lines.append(f"作業曜日：{work_day_name}曜日（金額基準: {price_threshold}円以上→クリックポスト）")
     lines.append(f"クリックポスト：{len(clickpost_groups)}件")
     lines.append(f"郵便書簡：{len(miniletter_groups)}件")
+    if blacklisted_orders:
+        # 重複order-idを除いてユニーク件数を算出
+        bl_unique = {bl['order_id'] for bl in blacklisted_orders}
+        lines.append(f"ブラックリスト除外：{len(bl_unique)}件")
     if skipped_orders:
         lines.append(f"スキップ：{len(skipped_orders)}件")
 
@@ -675,6 +965,16 @@ def write_result_text(clickpost_groups, miniletter_groups, duplicates,
         for oid in skipped_orders:
             lines.append(f"  {oid}")
 
+    # ブラックリスト除外
+    if blacklisted_orders:
+        lines.append("")
+        lines.append("【ブラックリスト除外】")
+        seen_bl = set()
+        for bl in blacklisted_orders:
+            if bl['order_id'] not in seen_bl:
+                lines.append(f"  {bl['order_id']} → {bl['reason']}: {bl['detail']}")
+                seen_bl.add(bl['order_id'])
+
     # 重複注文コメント（同一配送先に複数注文）
     if duplicates:
         lines.append("")
@@ -683,7 +983,7 @@ def write_result_text(clickpost_groups, miniletter_groups, duplicates,
             lines.append(f"{dup['name']}様（{dup['postal']}）: {dup['count']}件")
             for i, oid in enumerate(dup['order_ids']):
                 price = dup['prices'][i]
-                kind = 'クリックポスト' if price >= PRICE_THRESHOLD else '郵便書簡'
+                kind = 'クリックポスト' if price >= price_threshold else '郵便書簡'
                 lines.append(f"  {oid} → {price:.0f}円（{kind}）")
 
     # クリックポスト URL
@@ -730,6 +1030,20 @@ def main():
     print("FBMツール - Amazon FBM注文処理スクリプト")
     print("=" * 60)
     print(f"処理フォルダ: {folder}")
+
+    # --- 設定ファイルの読み込み ---
+    input_dir = os.path.join(folder, 'input')
+    price_threshold_by_day, day_cutoff_hour = load_config(input_dir)
+
+    # --- 作業曜日・金額基準の決定 ---
+    now = datetime.now()
+    work_weekday, price_threshold, work_day_name = get_work_day_and_threshold(
+        now, price_threshold_by_day, day_cutoff_hour
+    )
+    print(f"実行日時: {now.strftime('%Y-%m-%d %H:%M')}")
+    print(f"作業曜日: {work_day_name}曜日"
+          f"{'（' + str(day_cutoff_hour) + '時以降のため翌日扱い）' if now.hour >= day_cutoff_hour else ''}")
+    print(f"金額基準: {price_threshold}円以上 → クリックポスト / 未満 → 郵便書簡")
     print()
 
     # --- 入力ファイルの検索 ---
@@ -775,9 +1089,26 @@ def main():
     price_lookup = build_price_lookup(price_rows)
     print(f"  価格データ: {len(price_lookup)} 件のorder-id")
 
+    # --- ブラックリスト除外 ---
+    blacklist_buyers, blacklist_addrs = load_blacklist(input_dir)
+    if blacklist_buyers or blacklist_addrs:
+        print(f"\n【ブラックリスト】")
+        print(f"  ブラックリスト読み込み: 購入者名 {len(blacklist_buyers)} 件、住所 {len(blacklist_addrs)} 件")
+        send_rows, blacklisted_orders = filter_blacklisted_orders(
+            send_rows, blacklist_buyers, blacklist_addrs
+        )
+        bl_unique = {bl['order_id'] for bl in blacklisted_orders}
+        if blacklisted_orders:
+            print(f"  ブラックリスト除外: {len(bl_unique)} 件")
+    else:
+        blacklisted_orders = []
+        bl_path = os.path.join(input_dir, BLACKLIST_FILENAME)
+        if not os.path.exists(bl_path):
+            print(f"\nブラックリスト: なし（input/{BLACKLIST_FILENAME} が見つかりません）")
+
     # --- グループ化・分類 ---
     clickpost_groups, miniletter_groups, duplicates, skipped_orders = \
-        group_and_classify(send_rows, price_lookup)
+        group_and_classify(send_rows, price_lookup, price_threshold)
 
     # --- 出力ファイル名の生成 ---
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -802,7 +1133,8 @@ def main():
 
     # --- 結果テキスト ---
     write_result_text(clickpost_groups, miniletter_groups, duplicates,
-                      skipped_orders, txt_output)
+                      skipped_orders, blacklisted_orders, txt_output,
+                      price_threshold, work_day_name)
 
     print()
     print("処理完了！")
